@@ -6,7 +6,7 @@ import json
 import pytest
 
 from predict_then_compile import cli
-from predict_then_compile.audit_mcp import assess, servers_in
+from predict_then_compile.audit_mcp import assess, iter_servers, servers_in
 from predict_then_compile.audit_mcp import main as audit_main
 from predict_then_compile.policy_compiler import PolicyCompiler
 
@@ -79,11 +79,67 @@ def test_other_policy(sample, capsys):
         ({"mcpServers": {"a": {}}}, ["a"]),
         ({"servers": {"b": {}}}, ["b"]),
         ({"projects": {"/p1": {"mcpServers": {"c": {}}}, "/p2": {"mcpServers": {"d": {}}}}}, ["c", "d"]),
+        (
+            {
+                "mcpServers": {"gh": {}},
+                "projects": {
+                    "/a": {"mcpServers": {"fs": {}}},
+                    "/b": {"mcpServers": {"fs": {}}},
+                },
+            },
+            ["fs (/a)", "fs (/b)", "gh"],
+        ),
+        (
+            {
+                "mcpServers": {"fs": {}},
+                "projects": {"/a": {"mcpServers": {"fs": {}}}},
+            },
+            ["fs", "fs (/a)"],
+        ),
+        ({"projects": {"/a": "invalid", "/b": {"mcpServers": "invalid"}}}, []),
         ({"other": 1}, []),
     ],
 )
 def test_config_shapes(cfg, names):
     assert sorted(servers_in(cfg)) == names
+
+
+def test_claude_json_top_level_and_project_servers(tmp_path, capsys):
+    cfg = {
+        "mcpServers": {
+            "gh": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"]},
+        },
+        "projects": {
+            "/a": {"mcpServers": {"fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem@1.0.0", "/"]}}},
+            "/b": {"mcpServers": {"fs": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem@1.0.0", "/tmp"]}}},
+        },
+    }
+    assert [(name, proj) for name, _, proj in iter_servers(cfg)] == [
+        ("gh", None),
+        ("fs", "/a"),
+        ("fs", "/b"),
+    ]
+
+    path = tmp_path / ".claude.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    assert audit_main([str(path), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["servers"]) == 3
+    by_key = {(row["server"], row.get("project")): row for row in data["servers"]}
+    assert ("gh", None) in by_key
+    assert "project" not in by_key[("gh", None)]
+    assert any("broad folder (/)" in n for n in by_key[("fs", "/a")]["notes"])
+    assert by_key[("fs", "/b")]["intervention"] == "Proceed"
+    assert data["flagged"] == 1
+
+    assert audit_main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "servers checked: 3" in out
+    assert "- gh:" in out
+    assert "- fs (/a):" in out
+    assert "- fs (/b):" in out
+    assert "1 of 3 servers need a look." in out
 
 
 def test_placeholder_secret_is_not_flagged():

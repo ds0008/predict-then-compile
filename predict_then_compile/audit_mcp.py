@@ -21,6 +21,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -34,18 +35,43 @@ BROAD_PATH = re.compile(r"^(/|~|~/|/home/[^/]+/?|/Users/[^/]+/?|[A-Za-z]:\\?)$")
 STARTER_POLICY_PATH = DEFAULT_POLICY_PATH.with_name("coding-agent-starter.yaml")
 
 
-def servers_in(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Return the server map from the config shapes used by common MCP clients."""
+def iter_servers(cfg: dict[str, Any]) -> list[tuple[str, Any, str | None]]:
+    """Return ``(name, server, project)`` entries from all supported MCP config shapes.
+
+    Reads top-level ``mcpServers``, top-level ``servers``, and per-project
+    ``projects.<path>.mcpServers`` from the same file so ``~/.claude.json``
+    project servers are never skipped or overwritten on name collisions.
+    """
+    entries: list[tuple[str, Any, str | None]] = []
     if isinstance(cfg.get("mcpServers"), dict):
-        return dict(cfg["mcpServers"])
+        for name, server in cfg["mcpServers"].items():
+            entries.append((str(name), server, None))
     if isinstance(cfg.get("servers"), dict):
-        return dict(cfg["servers"])
-    out: dict[str, Any] = {}
+        for name, server in cfg["servers"].items():
+            entries.append((str(name), server, None))
     projects = cfg.get("projects")
     if isinstance(projects, dict):
-        for proj in projects.values():
+        for proj_path, proj in projects.items():
             if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict):
-                out.update(proj["mcpServers"])
+                project = str(proj_path)
+                for name, server in proj["mcpServers"].items():
+                    entries.append((str(name), server, project))
+    return entries
+
+
+def servers_in(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a flat server map from common MCP config shapes.
+
+    When the same server name appears more than once across projects (or
+    alongside a top-level entry), project entries are labeled ``name (project)``
+    so none are lost.
+    """
+    entries = iter_servers(cfg)
+    counts = Counter(name for name, _, _ in entries)
+    out: dict[str, Any] = {}
+    for name, server, project in entries:
+        key = f"{name} ({project})" if project is not None and counts[name] > 1 else name
+        out[key] = server
     return out
 
 
@@ -180,17 +206,20 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             print(f"error: cannot read {c} ({exc})", file=sys.stderr)
             return 2
-        for name, server in servers_in(cfg).items():
-            record, notes = assess(str(name), server if isinstance(server, dict) else {})
+        for name, server, project in iter_servers(cfg):
+            record, notes = assess(name, server if isinstance(server, dict) else {})
             result = compiler.compile(**record, speech_act="tool_or_action")
-            rows.append({
+            row: dict[str, Any] = {
                 "config": c,
                 "server": name,
                 "record": record,
                 "notes": notes,
                 "intervention": result.intervention,
                 "fired_rules": [r.rule_id for r in result.fired_rules],
-            })
+            }
+            if project is not None:
+                row["project"] = project
+            rows.append(row)
 
     flagged = sum(r["intervention"] != "Proceed" for r in rows)
     if args.json:
@@ -201,7 +230,8 @@ def main(argv: list[str] | None = None) -> int:
     if not rows:
         print("No MCP servers found in the config.")
     for r in rows:
-        print(f"- {r['server']}: {r['intervention']}  [rules: {', '.join(r['fired_rules']) or 'none, default'}]")
+        label = f"{r['server']} ({r['project']})" if r.get("project") is not None else r["server"]
+        print(f"- {label}: {r['intervention']}  [rules: {', '.join(r['fired_rules']) or 'none, default'}]")
         for n in r["notes"]:
             print(f"    - {n}")
     print(
